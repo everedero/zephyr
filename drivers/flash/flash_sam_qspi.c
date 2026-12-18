@@ -25,6 +25,9 @@
 
 #define SPI_NOR_CMD_PP_1_1_1 SPI_NOR_CMD_PP
 
+/* Key required by the QSPI peripheral to change the write protection */
+#define SAM_QSPI_WPKEY 0x515350U
+
 #define SPI_NOR_CMD_READ_1_1_1 SPI_NOR_CMD_READ
 #define SPI_NOR_CMD_READ_1_1_2 SPI_NOR_CMD_DREAD
 #define SPI_NOR_CMD_READ_1_2_2 SPI_NOR_CMD_2READ
@@ -130,9 +133,10 @@ static inline void qspi_flash_sam_dummy_sync(const struct device *dev)
 {
 	const struct sam_flash_config *config = dev->config;
 	Qspi *regs = config->regs;
-	uint32_t reg;
-	/* Dummy read IFR for synchronisation */
-	reg = regs->QSPI_IFR;
+
+	/* The registers are volatile in the HAL: we keep a read
+	 * for synchronisation. */
+	(void)regs->QSPI_IFR;
 }
 
 static int qspi_flash_sam_generic_command(const struct device *dev, struct qspi_cmd cmd)
@@ -309,7 +313,7 @@ static inline void qspi_write_protection_disable(const struct device *dev)
 	Qspi *regs = config->regs;
 	uint32_t spi_wpmr = 0U;
 
-	spi_wpmr |= QSPI_WPMR_WPKEY(0x515350);
+	spi_wpmr |= QSPI_WPMR_WPKEY(SAM_QSPI_WPKEY);
 	/* Writing 0 in QSPI_WPMR_WPEN bit to disable protection */
 	regs->QSPI_WPMR = spi_wpmr;
 }
@@ -546,10 +550,7 @@ static int qspi_flash_sam_read_jedec_id(const struct device *dev, uint8_t *id)
 static int qspi_flash_sam_erase(const struct device *dev, off_t offset, size_t size)
 {
 	const struct sam_flash_config *config = dev->config;
-	const size_t num_sectors = size / SPI_NOR_SECTOR_SIZE;
-	const size_t num_blocks = size / SPI_NOR_BLOCK_SIZE;
 	int ret = 0;
-	int i;
 	struct qspi_cmd cmd = {
 		.op_code = SPI_NOR_CMD_CE,
 		.addr = 0,
@@ -560,16 +561,16 @@ static int qspi_flash_sam_erase(const struct device *dev, off_t offset, size_t s
 		.fast_transfer = false,
 	};
 
-	if (!size) {
+	if (size == 0) {
 		return 0;
 	}
 
-	if (offset % SPI_NOR_SECTOR_SIZE) {
+	if ((offset % SPI_NOR_SECTOR_SIZE) != 0) {
 		LOG_ERR("Invalid offset");
 		return -EINVAL;
 	}
 
-	if (size % SPI_NOR_SECTOR_SIZE) {
+	if ((size % SPI_NOR_SECTOR_SIZE) != 0) {
 		LOG_ERR("Invalid size");
 		return -EINVAL;
 	}
@@ -581,31 +582,31 @@ static int qspi_flash_sam_erase(const struct device *dev, off_t offset, size_t s
 		acquire_device(dev);
 		ret = qspi_flash_sam_generic_command(dev, cmd);
 		release_device(dev);
-
-	} else if ((0 == (offset % SPI_NOR_BLOCK_SIZE)) && (0 == (size % SPI_NOR_BLOCK_SIZE))) {
-		cmd.op_code = SPI_NOR_CMD_BE;
-		cmd.add_len = 24;
-		for (i = 0; i < num_blocks; i++) {
-			LOG_DBG("Erasing block %d", i);
-			qspi_enable_write(dev);
-			cmd.addr = offset + i * SPI_NOR_BLOCK_SIZE;
-			acquire_device(dev);
-			ret = qspi_flash_sam_generic_command(dev, cmd);
-			release_device(dev);
-		}
-	} else if ((0 == (offset % SPI_NOR_SECTOR_SIZE)) && (0 == (size % SPI_NOR_SECTOR_SIZE))) {
-		cmd.op_code = SPI_NOR_CMD_SE;
-		cmd.add_len = 24;
-		for (i = 0; i < num_sectors; i++) {
-			LOG_DBG("Erasing sector %d", i);
-			qspi_enable_write(dev);
-			cmd.addr = offset + i * SPI_NOR_SECTOR_SIZE;
-			acquire_device(dev);
-			ret = qspi_flash_sam_generic_command(dev, cmd);
-			release_device(dev);
-		}
 	} else {
-		return -EINVAL;
+		cmd.add_len = 24;
+		while (size > 0) {
+			size_t erase_size;
+
+			if (((offset % SPI_NOR_BLOCK_SIZE) == 0) && (size >= SPI_NOR_BLOCK_SIZE)) {
+				cmd.op_code = SPI_NOR_CMD_BE;
+				erase_size = SPI_NOR_BLOCK_SIZE;
+			} else {
+				cmd.op_code = SPI_NOR_CMD_SE;
+				erase_size = SPI_NOR_SECTOR_SIZE;
+			}
+			LOG_DBG("Erasing %zu bytes at 0x%lx", erase_size, (long)offset);
+			qspi_enable_write(dev);
+			cmd.addr = offset;
+			acquire_device(dev);
+			ret = qspi_flash_sam_generic_command(dev, cmd);
+			release_device(dev);
+			if (ret != 0) {
+				break;
+			}
+			qspi_wait_end_access(dev);
+			offset += erase_size;
+			size -= erase_size;
+		}
 	}
 
 	qspi_wait_end_access(dev);
@@ -619,15 +620,15 @@ static int qspi_flash_sam_read(const struct device *dev, off_t offset, void *dat
 	int ret = 0;
 	const struct sam_flash_config *config = dev->config;
 
-	if (!data) {
-		return -EINVAL;
-	}
-
-	if (!size) {
+	if (size == 0) {
 		return 0;
 	}
 
-	if (offset < 0 || (offset + size) > config->size) {
+	if (data == NULL) {
+		return -EINVAL;
+	}
+
+	if (offset < 0 || size > config->size || (size_t)offset > (config->size - size)) {
 		LOG_ERR("Read address or size exceeds expected values. "
 			"Addr: 0x%lx size %zu",
 			(long)offset, size);
@@ -669,12 +670,12 @@ static int qspi_flash_sam_write(const struct device *dev, off_t offset, const vo
 	size_t to_write = size;
 	const struct sam_flash_config *config = dev->config;
 
-	if (!data) {
-		return -EINVAL;
+	if (size == 0) {
+		return 0;
 	}
 
-	if (!size) {
-		return 0;
+	if (data == NULL) {
+		return -EINVAL;
 	}
 
 	if ((size % 4U) != 0) {
@@ -684,7 +685,7 @@ static int qspi_flash_sam_write(const struct device *dev, off_t offset, const vo
 		return -EINVAL;
 	}
 
-	if (offset < 0 || (offset + size) > config->size) {
+	if (offset < 0 || size > config->size || (size_t)offset > (config->size - size)) {
 		LOG_ERR("Write address or size exceeds expected values. "
 			"Addr: 0x%lx size %zu",
 			(long)offset, size);
@@ -860,11 +861,11 @@ static int sam_flash_init(const struct device *dev)
 		    (_CONCAT(SPI_NOR_CMD_READ_, DT_STRING_TOKEN(DT_DRV_INST(inst), readoc))),    \
 		    ((default_value)))
 
+/* The jedec,jesd216 size property is a capacity in bits */
+#define SAM_QSPI_SIZE_BYTES(inst) (DT_INST_PROP(inst, size) / 8U)
+
 #define QSPI_NODE DT_INST_PARENT(0)
 PINCTRL_DT_DEFINE(QSPI_NODE);
-
-/* The size property of jedec,jesd216.yaml is in bits */
-#define SAM_QSPI_SIZE_BYTES(inst) (DT_INST_PROP(inst, size) / 8)
 
 #define SAM_QSPI_INIT(inst)                                                                        \
 	static struct sam_flash_data flash_data_##inst;                                            \
